@@ -48,15 +48,24 @@ class Archive:
         await self._run(lambda: self.dir.mkdir(parents=True, exist_ok=True))
         await self.prune()
 
-    async def add(self, data: bytes, speakers: list[str], seconds: float | None) -> bool:
+    async def add(
+        self, data: bytes, speakers: list[str], seconds: float | None, sent_at: float | None = None
+    ) -> bool:
         if not self.enabled:
             return False
         if not is_wav(data):
             raise ValueError("only WAV announcements can be saved")
-        entry_id = f"{int(time.time() * 1000)}-{secrets.token_hex(4)}"
+        # En kopi telefonen ikke kunne aflevere med det samme, kommer senere med
+        # tidspunktet den blev sendt (millisekunder). Fremtid eller mere end 30
+        # dage tilbage er forkert, og så bruges nu.
+        now_ms = int(time.time() * 1000)
+        when = now_ms
+        if isinstance(sent_at, (int, float)) and now_ms - 30 * 86400 * 1000 <= sent_at <= now_ms + 5 * 60 * 1000:
+            when = int(sent_at)
+        entry_id = f"{when}-{secrets.token_hex(4)}"
         meta = {
             "id": entry_id,
-            "date": datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+            "date": datetime.fromtimestamp(when / 1000, UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
             "speakers": [str(name)[:100] for name in speakers][:50],
             "seconds": round(seconds) if isinstance(seconds, (int, float)) else None,
             "bytes": len(data),

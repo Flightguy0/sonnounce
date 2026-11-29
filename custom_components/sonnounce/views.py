@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import math
 from http import HTTPStatus
 
 from aiohttp import web
@@ -66,18 +67,24 @@ def _not_ready() -> web.Response:
     return _error("Sonnounce is not set up in Home Assistant yet", HTTPStatus.SERVICE_UNAVAILABLE)
 
 
-def _int(value: str | None) -> int | None:
-    try:
-        return int(float(value)) if value not in (None, "") else None
-    except ValueError:
-        return None
-
-
 def _float(value: str | None) -> float | None:
+    """Et tal fra adressen. "inf", "nan" og det der ikke er et tal, tæller som intet."""
     try:
-        return float(value) if value not in (None, "") else None
+        number = float(value) if value not in (None, "") else None
     except ValueError:
         return None
+    return number if number is not None and math.isfinite(number) else None
+
+
+def _int(value: str | None) -> int | None:
+    number = _float(value)
+    return int(number) if number is not None else None
+
+
+def _seconds(value: str | None) -> float | None:
+    """Beskedens længde. Højst en time; resten er en fejl, og så regnes den ud."""
+    number = _float(value)
+    return number if number is not None and 0 < number <= 3600 else None
 
 
 def _names(value: str | None) -> list[str]:
@@ -301,7 +308,7 @@ class AnnounceView(SonnounceView):
                 volume=_int(q.get("volume")),
                 music_volume=music_volume if music_volume is not None else 2,
                 duck=q.get("duck", "true") != "false",
-                duration=_float(q.get("durationSeconds")),
+                duration=_seconds(q.get("durationSeconds")),
                 host=q.get("host"),
                 # Appen siger nej, når beskeden allerede gemmes et andet sted.
                 archive=q.get("archive", "true") != "false",
@@ -324,9 +331,9 @@ class ArchiveView(SonnounceView):
         return web.json_response(await announcer.archive.stats())
 
     async def post(self, request: web.Request) -> web.Response:
+        """En kopi fra telefonen af en besked den selv sendte hjemme."""
         if denied := self.check(request):
             return denied
-        """En kopi fra telefonen af en besked den selv sendte hjemme."""
         announcer = _announcer(request)
         if not announcer:
             return _not_ready()
@@ -335,7 +342,10 @@ class ArchiveView(SonnounceView):
         try:
             data = await _body(request)
             saved = await announcer.archive.add(
-                data, _names(request.query.get("speakers")), _float(request.query.get("seconds"))
+                data,
+                _names(request.query.get("speakers")),
+                _seconds(request.query.get("seconds")),
+                _float(request.query.get("sent_at")),
             )
         except (AnnounceError, ValueError) as err:
             return _error(str(err))

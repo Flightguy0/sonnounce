@@ -192,12 +192,6 @@ class Announcer:
             count, since = 0, now
         self._failures[source] = (count + 1, since)
         return False
-        if self.key and given and hmac.compare_digest(given.encode(), self.key.encode()):
-            self._failures = 0
-            return True
-        self._failures += 1
-        self._failed_at = now
-        return False
 
     # Opdagelse
 
@@ -234,7 +228,7 @@ class Announcer:
         self._browser = AsyncServiceBrowser(aiozc.zeroconf, SONOS_SERVICE, handlers=[handler])
 
     async def all_systems(self, preferred: str | None = None) -> tuple[str, list[Speaker]]:
-        hosts = [clean_host(preferred), self.manual_host, self.known_host, *self.seen_hosts]
+        hosts = [local_ip(preferred), self.manual_host, self.known_host, *self.seen_hosts]
         try:
             entry, speakers = await self.sonos.fetch_all_systems(hosts)
         except SonosError as err:
@@ -443,6 +437,26 @@ def clean_host(value: str | None) -> str:
     if host.count(":") == 1:
         host = host.split(":", 1)[0]
     return host.strip()
+
+
+def local_ip(value: str | None) -> str:
+    """En højttaleradresse appen har sendt med, kun hvis det er en adresse på husets net.
+
+    Adressen kommer udefra, med kaldet. Home Assistant skal ikke kunne bedes
+    om at ringe til hvad som helst — kun til en højttaler derhjemme. Det
+    andet (navne, adresser på internettet) springes over, og så findes
+    højttalerne som de plejer.
+    """
+    host = clean_host(value)
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return ""
+    if address.version != 4:
+        return ""
+    if address.is_loopback or address.is_unspecified:
+        return ""
+    return host if address.is_private or address.is_link_local else ""
 
 
 def pick_speakers(system: list[Speaker], wanted: list[str] | None) -> list[Speaker]:
