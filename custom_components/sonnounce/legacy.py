@@ -1,13 +1,13 @@
-"""Beskeder på højttalere der ikke kan lægge en besked oven på musikken.
+"""Announcements on speakers that cannot play an announcement on top of the music.
 
-Det er S1 og de ældste modeller på S2. Musikken tones blødt ned, holder pause
-mens beskeden lyder, og tones op igen bagefter — samme nummer, samme sted i
-sangen, samme radio, samme lydstyrke. Radio kommer tilbage gennem køen:
-beskeden og radioen lægges efter hinanden, så højttaleren gør radioen klar mens
-beskeden spiller.
+That is S1 and the oldest models on S2. The music fades down softly, pauses
+while the announcement plays, and fades up again afterwards — same track, same
+spot in the song, same radio, same volume. Radio comes back through the queue:
+the announcement and the radio are queued one after the other, so the speaker
+gets the radio ready while the announcement plays.
 
-Samme fremgangsmåde som `Legacy.js` i Homey-appen og `LegacyAnnouncer.swift`
-i iPhone-appen, hvor tallene er forklaret.
+Same approach as `Legacy.js` in the Homey app and `LegacyAnnouncer.swift`
+in the iPhone app, where the numbers are explained.
 """
 
 from __future__ import annotations
@@ -17,13 +17,14 @@ import logging
 import struct
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from html import escape
 from typing import Any
 
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.storage import Store
 
-from .const import CLIP_PATH
+from .const import CLIP_PATH, DOMAIN
 from .sonos_local import Speaker
 from .sonos_upnp import SonosUPnP, seconds
 
@@ -32,6 +33,10 @@ _LOGGER = logging.getLogger(__name__)
 QUEUE_LEAD = 6.5
 SHORTEST_RADIO_CLIP = 7.0
 RADIO_TAIL = 0.6
+
+# If an announcement is still in the file after a restart, the music is only
+# restored if it was so recently that nobody can have touched the speaker.
+RESTORE_WINDOW = 10 * 60
 
 LIVE_PREFIXES = (
     "x-sonosapi-stream:", "x-sonosapi-radio:", "x-rincon-mp3radio:", "x-sonosapi-hls:",
@@ -44,7 +49,7 @@ def is_clip_url(address: str) -> bool:
 
 
 def is_direct_radio(track_uri: str) -> bool:
-    """Selve radioudsendelsen, ikke TuneIns indslag før den."""
+    """The radio broadcast itself, not TuneIn's intro before it."""
     if not (track_uri.startswith("x-rincon-mp3radio://") or track_uri.startswith("aac://")):
         return False
     return not any(word in track_uri for word in ("tunein-ondemand", "bump", ".m3u8"))
@@ -86,11 +91,11 @@ def didl(url: str) -> str:
 
 
 def pad_wav(audio: bytes, minimum: float, tail: float) -> tuple[bytes, float | None]:
-    """Lægger stilhed til sidst i en WAV-fil.
+    """Appends silence to the end of a WAV file.
 
-    Filen kommer til at vare mindst `minimum` sekunder og få mindst `tail`
-    sekunders stilhed til sidst. Er det ikke en WAV vi kan læse, kommer den
-    tilbage som den er.
+    The file ends up lasting at least `minimum` seconds with at least `tail`
+    seconds of silence at the end. If it is not a WAV we can read, it is
+    returned as is.
     """
     pos = 12
     byte_rate = 0
@@ -160,6 +165,80 @@ class Legacy:
         self.publish = publish
         self.active: dict[str, Entry] = {}
         self.generation = 0
+        # What has to be restored, saved so it can be done after a restart
+        # in the middle of an announcement: id → snapshot, clip, radio, times.
+        self._store: Store = Store(hass, 1, f"{DOMAIN}.legacy")
+        self._saved: dict[str, dict[str, Any]] = {}
+
+    # Restart in the middle of an announcement
+
+    def _remember(self, speaker_id: str, entry: Entry, duration: float) -> None:
+        radio = None
+        if entry.radio:
+            radio = {k: v for k, v in entry.radio.items() if k != "started_at"}
+        now = time.time()
+        self._saved[speaker_id] = {
+            "snapshot": asdict(entry.snapshot),
+            "clip": entry.clip,
+            "radio": radio,
+            "at": now,
+            "until": now + duration + 2,
+        }
+        self._store.async_delay_save(lambda: self._saved, 1)
+
+    def _forget(self, speaker_id: str) -> None:
+        if self._saved.pop(speaker_id, None) is not None:
+            self._store.async_delay_save(lambda: self._saved, 1)
+
+    async def restore_after_restart(self) -> None:
+        saved = await self._store.async_load() or {}
+        if not saved:
+            return
+        await self._store.async_remove()
+        now = time.time()
+        for speaker_id, item in saved.items():
+            try:
+                age = now - float(item["at"])
+                if age < 0 or age > RESTORE_WINDOW:
+                    continue
+                snapshot = Snapshot(**item["snapshot"])
+                delay = max(0.0, float(item.get("until", 0)) - now)
+            except (KeyError, TypeError, ValueError):
+                continue
+            self._background(
+                self._restore_saved(snapshot, item.get("radio"), delay),
+                f"sonnounce legacy restart {snapshot.name}",
+            )
+
+    async def _restore_saved(self, snapshot: Snapshot, radio: dict | None, delay: float) -> None:
+        host = snapshot.host
+        if delay:
+            await asyncio.sleep(delay)
+        # The speaker may have the whole announcement buffered and play it to the end.
+        for _ in range(40):
+            position = await self._quietly(self.upnp.position_info(host))
+            state = await self._quietly(self.upnp.transport_state(host))
+            if not position or not state:
+                return
+            playing = state in ("PLAYING", "TRANSITIONING")
+            if playing and not is_clip_url(position["track_uri"]):
+                # Something else is playing now — the radio started again by
+                # itself, or someone chose something. Then we leave it alone.
+                await self._tidy_queue(host, None)
+                return
+            if not playing:
+                # If it is stopped — on the announcement or jumped back in the
+                # queue after it — the music has to be restored.
+                break
+            await asyncio.sleep(0.5)
+        _LOGGER.info("%s: restoring the music after restart", snapshot.name)
+        if radio:
+            await self._tidy_queue(host, None)
+            if radio.get("play_mode"):
+                await self._quietly(self.upnp.set_play_mode(host, radio["play_mode"]))
+            await self._resume_radio(host, radio["radio"], snapshot, radio.get("quiet"))
+            return
+        await self._restore(snapshot)
 
     def _background(self, coro, name: str) -> None:
         self.hass.async_create_background_task(coro, name)
@@ -175,10 +254,10 @@ class Legacy:
         clip_volume: int,
         music_volume: int | None,
     ) -> str | None:
-        """Starter beskeden og vender tilbage når den spiller.
+        """Starts the announcement and returns once it is playing.
 
-        Giver id'et på en ekstra fil tilbage, når højttaleren henter sin egen
-        udgave af beskeden (før radio).
+        Returns the id of an extra file when the speaker fetches its own copy
+        of the announcement (before radio).
         """
         host = speaker.host
         running = self.active.get(speaker.id)
@@ -209,9 +288,10 @@ class Legacy:
                     snapshot.position["rel_time"] = now["rel_time"]
 
         self.active[speaker.id] = Entry(snapshot=snapshot, generation=mine, clip=stream_url)
+        self._remember(speaker.id, self.active[speaker.id], duration)
 
         if member:
-            # Kun den valgte højttaler tages ud af gruppen; resten spiller videre.
+            # Only the chosen speaker is taken out of the group; the rest keep playing.
             await self._quietly(self.upnp.leave_group(host))
         elif snapshot.media["uri"].startswith("x-rincon-queue:") and without_repeat(snapshot.play_mode):
             await self._quietly(self.upnp.set_play_mode(host, without_repeat(snapshot.play_mode)))
@@ -221,7 +301,7 @@ class Legacy:
             await self._quietly(self.upnp.set_mute(host, False))
         await self._quietly(self.upnp.set_volume(host, clip_volume))
         await self.upnp.play(host)
-        _LOGGER.debug("%s: besked med pause (før: %s)", speaker.name, snapshot.media["uri"])
+        _LOGGER.debug("%s: announcement with pause (before: %s)", speaker.name, snapshot.media["uri"])
 
         self._background(self._finish(speaker.id, mine, duration), f"sonnounce legacy {speaker.name}")
         return None
@@ -230,7 +310,7 @@ class Legacy:
     async def _quietly(coro):
         try:
             return await coro
-        except Exception:  # noqa: BLE001 — en enkelt kommando må ikke vælte resten
+        except Exception:  # noqa: BLE001 — a single command must not bring down the rest
             return None
 
     async def _snapshot(self, speaker: Speaker) -> Snapshot:
@@ -285,8 +365,9 @@ class Legacy:
         self.active[speaker.id] = Entry(
             snapshot=snapshot, generation=mine, clip=clip.url, radio=handover, drop=clip.drop
         )
+        self._remember(speaker.id, self.active[speaker.id], duration)
 
-        # Stop først og sæt beskedens lydstyrke mens der er stille.
+        # Stop first and set the announcement volume while it is silent.
         await self._quietly(self.upnp.stop(host))
         if snapshot.muted:
             await self._quietly(self.upnp.set_mute(host, False))
@@ -298,7 +379,7 @@ class Legacy:
         await self.upnp.seek(host, "TRACK_NR", str(track))
         await self.upnp.play(host)
         handover["started_at"] = time.monotonic()
-        _LOGGER.debug("%s: besked før radioen, nr. %s i køen", speaker.name, track)
+        _LOGGER.debug("%s: announcement before the radio, no. %s in the queue", speaker.name, track)
 
         async def queue_radio() -> None:
             await asyncio.sleep(max(0.0, 0.25 + duration - QUEUE_LEAD))
@@ -308,13 +389,13 @@ class Legacy:
             try:
                 await self.upnp.add_to_queue(host, radio, snapshot.media["metadata"], track + 1)
             except Exception as err:  # noqa: BLE001
-                _LOGGER.warning("radioen kom ikke i køen: %s", err)
+                _LOGGER.warning("the radio did not get into the queue: %s", err)
 
         self._background(queue_radio(), "sonnounce radio queue")
         self._background(self._finish(speaker.id, mine, duration), f"sonnounce legacy {speaker.name}")
         return clip.id
 
-    # Bagefter
+    # Afterwards
 
     async def _finish(self, speaker_id: str, mine: int, duration: float) -> None:
         entry = self.active.get(speaker_id)
@@ -338,6 +419,7 @@ class Legacy:
         if not current or current.generation != mine:
             return
         del self.active[speaker_id]
+        self._forget(speaker_id)
 
         if entry.radio:
             if waited == "wentOn":
@@ -448,11 +530,11 @@ class Legacy:
             await self._ramp(host, start, snapshot.volume)
             await self._tidy_queue(host, radio)
         except Exception as err:  # noqa: BLE001
-            _LOGGER.warning("%s: radioen kom ikke i gang igen: %s", snapshot.name, err)
+            _LOGGER.warning("%s: the radio did not start again: %s", snapshot.name, err)
             await self._quietly(self.upnp.set_volume(host, snapshot.volume))
 
     async def _tidy_queue(self, host: str, radio: str | None) -> None:
-        """Fjerner beskeder fra køen, og radioer vi selv har lagt der."""
+        """Removes announcements from the queue, and radios we put there ourselves."""
         uris = await self._quietly(self.upnp.queue_uris(host))
         if uris is None:
             return
@@ -469,7 +551,7 @@ class Legacy:
     async def _restore(self, s: Snapshot) -> None:
         host = s.host
         uri = s.media["uri"]
-        _LOGGER.debug("%s: sætter tilbage til %s", s.name, uri)
+        _LOGGER.debug("%s: restoring to %s", s.name, uri)
         await self._quietly(self.upnp.set_volume(host, s.quiet if s.quiet is not None else s.volume))
         if s.muted:
             await self._quietly(self.upnp.set_mute(host, True))
@@ -510,7 +592,7 @@ class Legacy:
                         break
                 await self._ramp(host, s.quiet, s.volume)
         except Exception as err:  # noqa: BLE001
-            _LOGGER.warning("%s: kunne ikke sætte musikken tilbage: %s", s.name, err)
+            _LOGGER.warning("%s: could not restore the music: %s", s.name, err)
             await self._quietly(self.upnp.set_volume(host, s.volume))
 
     async def _seek_and_check(self, host: str, target: str) -> None:

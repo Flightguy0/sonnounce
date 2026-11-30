@@ -1,8 +1,8 @@
-"""Taler med en Sonos-højttaler over UPnP på port 1400.
+"""Talks to a Sonos speaker over UPnP on port 1400.
 
-Den gamle vej, og den eneste S1-højttalere og de ældste S2-modeller har til at
-afspille noget de ikke selv har fundet. Se `legacy.py`. Samme kode som
-`SonosUPnP.js` i Homey-appen og `SonosUPnPClient.swift` i iPhone-appen.
+The old way, and the only one S1 speakers and the oldest S2 models have for
+playing something they did not find themselves. See `legacy.py`. Same code as
+`SonosUPnP.js` in the Homey app and `SonosUPnPClient.swift` in the iPhone app.
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ _RES = re.compile(r"<res[^>]*>([^<]*)</res>")
 
 
 def _fields(xml: str) -> dict[str, str]:
-    """Felterne i et SOAP-svar er flade: `<Navn>værdi</Navn>`."""
+    """The fields in a SOAP response are flat: `<Name>value</Name>`."""
     return {m.group(1): html.unescape(m.group(2)) for m in _FIELD.finditer(xml)}
 
 
@@ -143,7 +143,7 @@ class SonosUPnP:
         await self.call(host, RC, "SetMute", [("Channel", "Master"), ("DesiredMute", "1" if muted else "0")])
 
     async def add_to_queue(self, host: str, uri: str, metadata: str, position: int = 0) -> int:
-        """Lægger en adresse i køen. `position` 0 er til sidst."""
+        """Adds an address to the queue. `position` 0 means at the end."""
         r = await self.call(
             host,
             AV,

@@ -1,13 +1,13 @@
-"""Taler direkte med Sonos-højttalerne på det lokale net.
+"""Talks directly to the Sonos speakers on the local network.
 
-Det er den samme vej iPhone-appen og Homey-appen bruger: en websocket på port
-1443, som Sonos' egen app taler med. Den kræver hverken konto, login eller
-udviklernøgle — kun at afsenderen er på samme net. Home Assistant står i
-huset, så den betingelse er opfyldt, også når telefonen er et helt andet sted.
+It is the same route the iPhone app and the Homey app use: a websocket on port
+1443, which Sonos' own app talks to. It requires no account, login or
+developer key — only that the sender is on the same network. Home Assistant is in
+the house, so that condition is met, even when the phone is somewhere else entirely.
 
-Grænsefladen er ikke offentligt dokumenteret og kan i princippet ændre sig med
-en firmwareopdatering. Til gengæld er der ingen sky imellem og ingen konto der
-kan mangle.
+The interface is not publicly documented and could in principle change with
+a firmware update. On the other hand, there is no cloud in between and no account
+that can be missing.
 """
 
 from __future__ import annotations
@@ -30,7 +30,7 @@ _HOUSEHOLD = re.compile(r"<HouseholdControlID>([^<]+)</HouseholdControlID>")
 
 @dataclass
 class Speaker:
-    """Én højttaler, som den så ud da systemet sidst blev spurgt."""
+    """One speaker, as it looked when the system was last asked."""
 
     id: str
     name: str
@@ -47,25 +47,25 @@ class Speaker:
 
 
 class SonosError(Exception):
-    """En højttaler sagde nej eller svarede ikke."""
+    """A speaker said no or did not answer."""
 
 
 class SonosLocal:
-    """Kommandoerne over websocketten."""
+    """The commands over the websocket."""
 
     def __init__(self, session: aiohttp.ClientSession) -> None:
         self._session = session
-        # Pr. adresse og ikke ét for alle: et hus kan have både et S1- og et
-        # S2-system, og spørger man det ene med det andets id, svarer det med
-        # en fejl.
+        # Per address and not one for all: a home can have both an S1 and an
+        # S2 system, and asking one with the other's id gets an
+        # error.
         self._households: dict[str, str] = {}
 
     async def _call(self, host: str, header: dict, body: dict | None = None) -> dict:
-        """Sender én kommando og venter på svaret.
+        """Sends one command and waits for the reply.
 
-        Hver kommando får sin egen forbindelse. En besked sendes sjældent, og
-        en forbindelse der har stået åben i timevis er den slags der fejler
-        netop når den skal bruges.
+        Each command gets its own connection. Announcements are sent rarely, and
+        a connection that has been open for hours is the kind that fails
+        exactly when it is needed.
         """
         cmd_id = str(time.time_ns())
         url = f"wss://{host}:1443/websocket/api"
@@ -75,8 +75,8 @@ class SonosLocal:
                     url,
                     protocols=[SUBPROTOCOL],
                     headers={"X-Sonos-Api-Key": API_KEY},
-                    # Højttaleren har et selvsigneret certifikat. Der er ingen
-                    # udsteder at spørge på et lokalt net.
+                    # The speaker has a self-signed certificate. There is no
+                    # issuer to ask on a local network.
                     ssl=False,
                 ) as ws:
                     await ws.send_str(json.dumps([{**header, "cmdId": cmd_id}, body or {}]))
@@ -93,7 +93,7 @@ class SonosLocal:
                             continue
                         reply_header, reply_body = parsed[0], parsed[1]
                         if reply_header.get("cmdId") != cmd_id:
-                            continue  # Hændelser højttaleren sender af sig selv.
+                            continue  # Events the speaker sends on its own.
                         if reply_header.get("success") is False or reply_header.get("type") == "globalError":
                             raise SonosError(
                                 (reply_body or {}).get("errorCode") or f"{header['command']} was rejected"
@@ -106,7 +106,7 @@ class SonosLocal:
         raise SonosError(f"the connection to {host} closed")
 
     async def status_page(self, host: str, timeout: float = TIMEOUT) -> str:
-        """Højttalerens statusside, frit tilgængelig på det lokale net."""
+        """The speaker's status page, freely available on the local network."""
         try:
             async with self._session.get(
                 f"http://{host}:1400/status/zp", timeout=aiohttp.ClientTimeout(total=timeout)
@@ -131,11 +131,12 @@ class SonosLocal:
             return False
 
     async def fetch_all_systems(self, hosts: list[str | None]) -> tuple[str, list[Speaker]]:
-        """Højttalerne fra alle Sonos-systemer, der kan nås fra adresserne.
+        """The speakers from all Sonos systems that can be reached from the addresses.
 
-        Et S1 og et S2 kan ikke være i samme system, men de står fint på samme
-        net. Adresserne spørges samtidig, og der spørges kun én i hvert system
-        om resten. Den første der svarer står først — den huskes til næste gang.
+        An S1 and an S2 cannot be in the same system, but they live fine on the same
+        network. The addresses are asked at the same time, and only one in each system
+        is asked about the rest. The first to answer comes first — it is remembered
+        for next time.
         """
         unique = list(dict.fromkeys(h for h in hosts if h))
 
@@ -173,7 +174,7 @@ class SonosLocal:
         return next(iter(by_household.values())), speakers
 
     async def fetch_system(self, host: str) -> list[Speaker]:
-        """Alle højttalere og grupper. Ét kald giver hele billedet."""
+        """All speakers and groups. One call gives the whole picture."""
         household = await self.household_id(host)
         reply = await self._call(
             host,
@@ -214,7 +215,7 @@ class SonosLocal:
         return speakers
 
     def _header(self, namespace: str, command: str, speaker: Speaker) -> dict:
-        # S1 vil have husstands-id'et med i hver kommando; S2 er ligeglad.
+        # S1 wants the household id in every command; S2 doesn't care.
         header = {"namespace": namespace, "command": command, "playerId": speaker.id}
         if speaker.household_id:
             header["householdId"] = speaker.household_id
@@ -234,10 +235,10 @@ class SonosLocal:
         )
 
     async def load_audio_clip(self, speaker: Speaker, stream_url: str, volume: float) -> None:
-        """Afspiller beskeden oven på det der spiller.
+        """Plays the announcement on top of what is playing.
 
-        `volume` gælder kun beskeden. Derfor kan musikken skrues helt ned mens
-        beskeden kommer ud i højttalerens normale lydstyrke.
+        `volume` applies only to the announcement. That is why the music can be turned
+        all the way down while the announcement comes out at the speaker's normal volume.
         """
         await self._call(
             speaker.host,

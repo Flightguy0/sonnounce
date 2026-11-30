@@ -1,10 +1,10 @@
-"""Selve afsendelsen, og opdagelsen af højttalerne.
+"""The sending itself, and discovery of the speakers.
 
-Rækkefølgen er den samme som i iPhone- og Homey-appen: læs højttalerens egen
-lydstyrke, skru musikken ned, send beskeden med den oprindelige værdi, og skru
-op igen når den er talt ud. Musikken skrues ned frem for at blive sat på pause
-— pause giver for meget forsinkelse. Højttalere der ikke kan lægge en besked
-oven på musikken, går gennem `legacy.py`.
+The order is the same as in the iPhone and Homey apps: read the speaker's own
+volume, duck the music, send the announcement at the original volume, and
+restore the volume once it has finished. The music is ducked rather than paused
+— pausing adds too much delay. Speakers that cannot play an announcement on top
+of the music go through `legacy.py`.
 """
 
 from __future__ import annotations
@@ -47,6 +47,13 @@ _LOGGER = logging.getLogger(__name__)
 
 SONOS_SERVICE = "_sonos._tcp.local."
 
+# This many speaker addresses are remembered from Bonjour; the oldest are forgotten first.
+MAX_SEEN_HOSTS = 64
+
+# A ducked speaker still listed in the file after a restart is only restored if
+# it was so recent that nobody can have adjusted the volume themselves.
+DUCK_RESTORE_WINDOW = 10 * 60
+
 
 @dataclass
 class AnnounceResult:
@@ -67,7 +74,7 @@ class AnnounceResult:
 
 
 class AnnounceError(Exception):
-    """Beskeden kunne ikke sendes. Teksten går videre til telefonen."""
+    """The announcement could not be sent. The text is passed on to the phone."""
 
 
 class Announcer:
@@ -81,28 +88,36 @@ class Announcer:
         self.clips = ClipStore(hass)
         self.legacy = Legacy(hass, self.upnp, self._publish)
         self._store: Store = Store(hass, 1, f"{DOMAIN}.state")
+        # Speakers whose music is ducked right now: id → original volume etc.
+        # Saved so the volume can be restored if Home Assistant restarts in the
+        # middle of an announcement.
+        self._ducked_store: Store = Store(hass, 1, f"{DOMAIN}.ducked")
+        self._ducked: dict[str, dict[str, Any]] = {}
         self.known_host: str | None = None
-        self.seen_hosts: set[str] = set()
+        # Ordered like a list, so the oldest can be forgotten first.
+        self.seen_hosts: dict[str, None] = {}
         self._browser = None
         self._reachable: bool | None = None
         self._checking = False
         self.last_announcement: float | None = None
         self.key: str = ""
-        # Forkerte nøgler, talt pr. afsender: adresse → (antal, første gang).
+        # Wrong keys, counted per sender: address → (count, first time).
         self._failures: dict[str, tuple[int, float]] = {}
-        # Hvornår parringsvinduet lukker igen (0 = lukket).
+        # When the pairing window closes again (0 = closed).
         self._pairing_until = 0.0
 
     async def async_start(self) -> None:
         state = await self._store.async_load() or {}
         self.known_host = state.get("known_host")
-        # Nøglen telefonen bruger. Laves én gang og bliver stående — en ny ved
-        # hver genstart ville betyde at appen holdt op med at virke, hver gang
-        # Home Assistant blev opdateret.
+        # The key the phone uses. Created once and kept — a new one on every
+        # restart would mean the app stopped working every time Home Assistant
+        # was updated.
         self.key = state.get("key") or ""
         if not self.key:
             self.key = secrets.token_urlsafe(32)
             await self._store.async_save(self._state())
+        await self._restore_after_restart()
+        await self.legacy.restore_after_restart()
         await self._start_browser()
 
     async def async_stop(self) -> None:
@@ -114,20 +129,84 @@ class Announcer:
             self._browser = None
         self.clips.clear()
 
+    # Music that was ducked before a restart
+
+    async def _restore_after_restart(self) -> None:
+        ducked = await self._ducked_store.async_load() or {}
+        if not ducked:
+            return
+        now = time.time()
+        for speaker_id, item in ducked.items():
+            try:
+                age = now - float(item["at"])
+                if age < 0 or age > DUCK_RESTORE_WINDOW:
+                    continue
+                speaker = Speaker(
+                    id=speaker_id,
+                    name=item.get("name", speaker_id),
+                    host=item["host"],
+                    household_id=item.get("household_id"),
+                    supports_audio_clip=True,
+                    supports_playback=True,
+                    group_id=None,
+                    is_playing=True,
+                )
+                volume = int(item["volume"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            # Restores the volume when the announcement would have finished. If
+            # that has already happened, right away.
+            delay = max(0.0, float(item.get("until", 0)) - now)
+            self.hass.async_create_background_task(
+                self._restore_one(speaker, volume, delay), "sonnounce restore after restart"
+            )
+        await self._ducked_store.async_remove()
+
+    async def _restore_one(self, speaker: Speaker, volume: int, delay: float) -> None:
+        if delay:
+            await asyncio.sleep(delay)
+        try:
+            await self.sonos.set_volume(speaker, volume)
+            _LOGGER.info("restored volume on %s after restart", speaker.name)
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("could not restore volume on %s after restart: %s", speaker.name, err)
+
+    def _mark_ducked(self, speaker: Speaker, original: int, seconds: float) -> None:
+        # If the speaker is already listed, this is an announcement on top of
+        # another, and the first value is the right one.
+        self._ducked.setdefault(
+            speaker.id,
+            {
+                "host": speaker.host,
+                "household_id": speaker.household_id,
+                "name": speaker.name,
+                "volume": original,
+                "at": time.time(),
+                "until": time.time() + seconds + 2,
+            },
+        )
+        self._ducked_store.async_delay_save(lambda: self._ducked, 1)
+
+    def _unmark_ducked(self, speaker: Speaker, original: int) -> None:
+        item = self._ducked.get(speaker.id)
+        if item and item.get("volume") == original:
+            del self._ducked[speaker.id]
+            self._ducked_store.async_delay_save(lambda: self._ducked, 1)
+
     def _state(self) -> dict:
         return {"known_host": self.known_host, "key": self.key}
 
     async def reset_key(self) -> None:
-        """En ny nøgle. Alle telefoner skal så tilføje Home Assistant igen."""
+        """A new key. All phones must then add Home Assistant again."""
         self.key = secrets.token_urlsafe(32)
         await self._store.async_save(self._state())
 
-    # Parring
+    # Pairing
 
     def open_pairing(self) -> None:
-        """Lader én ny telefon eller computer hente nøglen de næste minutter.
+        """Lets one new phone or computer fetch the key for the next few minutes.
 
-        Åbnes af en administrator under Konfigurer i Home Assistant.
+        Opened by an administrator under Configure in Home Assistant.
         """
         self._pairing_until = time.monotonic() + PAIRING_SECONDS
 
@@ -138,14 +217,14 @@ class Announcer:
     def pairing_open(self) -> bool:
         return time.monotonic() < self._pairing_until
 
-    # Nøglen
+    # The key
 
     @staticmethod
     def _source(remote: str | None) -> str:
-        """Hvem et forkert forsøg tælles på.
+        """Who a wrong attempt is counted against.
 
-        IPv6 tælles pr. /64, for ét hjem eller én maskine råder typisk over en
-        hel /64 og kan ellers bare skifte adresse.
+        IPv6 is counted per /64, because one home or one machine typically has
+        a whole /64 and could otherwise just switch address.
         """
         try:
             address = ipaddress.ip_address(remote or "")
@@ -158,10 +237,10 @@ class Announcer:
         return str(address)
 
     def locked_out(self, remote: str | None) -> bool:
-        """Om afsenderen har prøvet med forkerte nøgler for mange gange.
+        """Whether the sender has tried wrong keys too many times.
 
-        Det gælder kun den afsender — telefoner der har den rigtige nøgle,
-        kan stadig komme igennem, selv om nogen andre prøver at gætte.
+        This only applies to that sender — phones that have the right key can
+        still get through, even while someone else is trying to guess.
         """
         source = self._source(remote)
         entry = self._failures.get(source)
@@ -174,10 +253,10 @@ class Announcer:
         return count >= MAX_FAILURES
 
     def authorize(self, given: str | None, remote: str | None) -> bool:
-        """Kontrollerer nøglen på et kald.
+        """Checks the key on a request.
 
-        Sammenligningen tager lige lang tid uanset hvor mange tegn der passer.
-        Spørg `locked_out` først; et forkert forsøg tælles på afsenderen.
+        The comparison takes the same time regardless of how many characters match.
+        Ask `locked_out` first; a wrong attempt is counted against the sender.
         """
         if self.key and given and hmac.compare_digest(given.encode(), self.key.encode()):
             return True
@@ -193,16 +272,19 @@ class Announcer:
         self._failures[source] = (count + 1, since)
         return False
 
-    # Opdagelse
+    # Discovery
 
     @callback
     def remember_host(self, host: str | None) -> None:
-        """En højttaler set på nettet — af browseren eller Home Assistants egen opdagelse."""
+        """A speaker seen on the network — by the browser or Home Assistant's own discovery."""
         if host and ":" not in host:
-            self.seen_hosts.add(host)
+            self.seen_hosts.pop(host, None)
+            self.seen_hosts[host] = None
+            while len(self.seen_hosts) > MAX_SEEN_HOSTS:
+                del self.seen_hosts[next(iter(self.seen_hosts))]
 
     async def _start_browser(self) -> None:
-        """Lytter efter Sonos på Bonjour, så adresserne er kendt på forhånd."""
+        """Listens for Sonos on Bonjour, so the addresses are known in advance."""
         try:
             from homeassistant.components import zeroconf
             from zeroconf import ServiceStateChange
@@ -210,7 +292,7 @@ class Announcer:
 
             aiozc = await zeroconf.async_get_async_instance(self.hass)
         except Exception as err:  # noqa: BLE001
-            _LOGGER.debug("ingen Bonjour-opdagelse: %s", err)
+            _LOGGER.debug("no Bonjour discovery: %s", err)
             return
 
         async def resolve(name: str) -> None:
@@ -248,14 +330,14 @@ class Announcer:
         _, speakers = await self.all_systems()
         return [{"id": s.id, "name": s.name} for s in speakers if s.can_announce]
 
-    # Adressen højttalerne henter fra
+    # The address the speakers fetch from
 
     def _base_url(self, speaker_host: str) -> str:
-        """Hvor højttaleren kan nå Home Assistant.
+        """Where the speaker can reach Home Assistant.
 
-        Har man selv skrevet en intern adresse ind i Home Assistant, er det den.
-        Ellers den adresse Home Assistant bruger mod højttaleren — den kan
-        højttaleren nå tilbage på, for den kom lige derfra.
+        If an internal URL has been entered in Home Assistant, it is that one.
+        Otherwise the address Home Assistant uses toward the speaker — the
+        speaker can reach back on it, since the request just came from there.
         """
         internal = self.hass.config.internal_url
         if internal:
@@ -271,7 +353,7 @@ class Announcer:
         url = f"{self._base_url(speaker_host)}{CLIP_PATH}/{clip_id}"
         return Published(id=clip_id, url=url, drop=lambda: self.clips.drop(clip_id))
 
-    # Afsendelse
+    # Sending
 
     async def announce(
         self,
@@ -285,7 +367,7 @@ class Announcer:
         host: str | None = None,
         archive: bool = True,
     ) -> AnnounceResult:
-        """Sender beskeden og fortæller automatiseringer hvad der kom ud af det."""
+        """Sends the announcement and tells automations how it went."""
         try:
             result = await self._run(audio, content_type, wanted, volume, music_volume, duck, duration, host)
         except AnnounceError as err:
@@ -310,7 +392,7 @@ class Announcer:
             try:
                 await self.archive.add(audio, reached, result.seconds)
             except Exception as err:  # noqa: BLE001
-                _LOGGER.warning("kunne ikke gemme beskeden: %s", err)
+                _LOGGER.warning("could not save the announcement: %s", err)
 
         self.hass.bus.async_fire(
             EVENT_PLAYED,
@@ -360,6 +442,7 @@ class Announcer:
                     if clip_volume is None:
                         clip_volume = current
                 if duck and speaker.is_playing:
+                    self._mark_ducked(speaker, originals[speaker.id], seconds)
                     await self.sonos.set_volume(speaker, music_volume)
                 await self.sonos.load_audio_clip(speaker, clip.url, clip_volume)
             except Exception as err:  # noqa: BLE001
@@ -379,7 +462,8 @@ class Announcer:
                 try:
                     await self.sonos.set_volume(speaker, original)
                 except Exception as err:  # noqa: BLE001
-                    _LOGGER.warning("kunne ikke skrue op igen på %s: %s", speaker.name, err)
+                    _LOGGER.warning("could not restore volume on %s: %s", speaker.name, err)
+                self._unmark_ducked(speaker, original)
             clip.drop()
 
         self.hass.async_create_background_task(restore(), "sonnounce restore")
@@ -394,7 +478,7 @@ class Announcer:
             for task in waits:
                 task.cancel()
         if not fetched:
-            _LOGGER.warning("ingen højttaler hentede beskeden fra %s", clip.url)
+            _LOGGER.warning("no speaker fetched the announcement from %s", clip.url)
 
         return AnnounceResult(
             sent=len(targets) - len(failed),
@@ -404,10 +488,10 @@ class Announcer:
             seconds=seconds,
         )
 
-    # Holder øje med om højttalerne svarer
+    # Keeps track of whether the speakers respond
 
     async def check_reachable(self) -> None:
-        """Kaldes hvert femte minut. Hændelserne fyrer kun når svaret skifter."""
+        """Called every five minutes. The events only fire when the answer changes."""
         if self._checking:
             return
         self._checking = True
@@ -429,7 +513,7 @@ class Announcer:
 
 
 def clean_host(value: str | None) -> str:
-    """Renser en adresse man selv har skrevet ind (http://, sti, port, anførselstegn)."""
+    """Cleans up a manually entered address (http://, path, port, quotes)."""
     host = str(value or "").strip().strip("\"'")
     if "://" in host:
         host = host.split("://", 1)[1]
@@ -440,12 +524,12 @@ def clean_host(value: str | None) -> str:
 
 
 def local_ip(value: str | None) -> str:
-    """En højttaleradresse appen har sendt med, kun hvis det er en adresse på husets net.
+    """A speaker address sent by the app, only if it is an address on the home network.
 
-    Adressen kommer udefra, med kaldet. Home Assistant skal ikke kunne bedes
-    om at ringe til hvad som helst — kun til en højttaler derhjemme. Det
-    andet (navne, adresser på internettet) springes over, og så findes
-    højttalerne som de plejer.
+    The address comes from outside, with the request. Home Assistant must not be
+    able to be asked to call just anything — only a speaker at home. Anything
+    else (names, addresses on the internet) is skipped, and the speakers are
+    then found the usual way.
     """
     host = clean_host(value)
     try:
@@ -460,7 +544,7 @@ def local_ip(value: str | None) -> str:
 
 
 def pick_speakers(system: list[Speaker], wanted: list[str] | None) -> list[Speaker]:
-    """Id først, navn bagefter: et id skifter hvis en højttaler bliver sat op igen."""
+    """Id first, name after: an id changes if a speaker is set up again."""
     usable = [s for s in system if s.can_announce]
     if not wanted:
         return usable
@@ -469,9 +553,9 @@ def pick_speakers(system: list[Speaker], wanted: list[str] | None) -> list[Speak
 
 
 def local_address_toward(host: str) -> str:
-    """Den af vores egne adresser, rutetabellen bruger mod højttaleren.
+    """The one of our own addresses that the routing table uses toward the speaker.
 
-    Der sendes ingenting — en UDP-sokkel skal bare vælge sin afsenderadresse.
+    Nothing is sent — a UDP socket just has to pick its source address.
     """
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         try:
@@ -482,7 +566,7 @@ def local_address_toward(host: str) -> str:
 
 
 def estimate_seconds(audio: bytes, content_type: str) -> float:
-    """Hvor længe beskeden varer. Kun WAV kan regnes ud; ellers gættes højt."""
+    """How long the announcement lasts. Only WAV can be calculated; otherwise guess high."""
     if "wav" not in (content_type or "").lower():
         return 60
     pos = 12

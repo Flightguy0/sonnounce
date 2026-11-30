@@ -1,17 +1,17 @@
-"""De gemte beskeder.
+"""The saved announcements.
 
-Slået fra som udgangspunkt. Slår man "Gem beskeder" til under integrationens
-indstillinger, bliver hver besked der går ud lagt her. Det gælder beskeder der
-går gennem Home Assistant hjemmefra, og dem telefonen sender direkte hjemme —
-for dem sender telefonen en kopi bagefter.
+Off by default. If you turn on "Save announcements" in the integration's
+settings, every announcement that goes out is stored here. That covers announcements
+that go through Home Assistant from away, and those the phone sends directly at
+home — for those the phone sends a copy afterwards.
 
-Beskederne forlader ikke huset. De ligger i Home Assistants konfigurationsmappe
-(og kommer derfor med i Home Assistants egne sikkerhedskopier), til man henter
-dem fra telefonen eller Mac'en — så slettes de herfra — eller til de bliver for
-gamle og ryddes væk af sig selv.
+The announcements do not leave the house. They live in Home Assistant's config
+folder (and are therefore included in Home Assistant's own backups) until they are
+fetched from the phone or the Mac — then they are deleted here — or until they get
+too old and are cleaned up on their own.
 
-Samme opbygning som `Archive.js` i Homey-appen: hver besked er en WAV-fil og
-en lille JSON-beskrivelse ved siden af.
+Same structure as `Archive.js` in the Homey app: each announcement is a WAV file
+with a small JSON description next to it.
 """
 
 from __future__ import annotations
@@ -55,9 +55,9 @@ class Archive:
             return False
         if not is_wav(data):
             raise ValueError("only WAV announcements can be saved")
-        # En kopi telefonen ikke kunne aflevere med det samme, kommer senere med
-        # tidspunktet den blev sendt (millisekunder). Fremtid eller mere end 30
-        # dage tilbage er forkert, og så bruges nu.
+        # A copy the phone could not deliver right away arrives later with
+        # the time it was sent (milliseconds). The future or more than 30
+        # days back is wrong, and then now is used.
         now_ms = int(time.time() * 1000)
         when = now_ms
         if isinstance(sent_at, (int, float)) and now_ms - 30 * 86400 * 1000 <= sent_at <= now_ms + 5 * 60 * 1000:
@@ -90,7 +90,7 @@ class Archive:
             try:
                 meta = json.loads((self.dir / name).read_text(encoding="utf-8"))
             except (OSError, ValueError):
-                continue  # Halvt skrevet; oprydningen tager den.
+                continue  # Half written; the cleanup will take it.
             if ID_PATTERN.match(str(meta.get("id", ""))):
                 entries.append(meta)
         return entries
@@ -135,7 +135,7 @@ class Archive:
         await self._run(clear)
 
     async def prune(self) -> None:
-        """Rydder beskeder væk der er for gamle, og de ældste hvis der er for mange."""
+        """Removes announcements that are too old, and the oldest if there are too many."""
 
         def prune() -> None:
             try:
@@ -150,7 +150,7 @@ class Archive:
                 valid = bool(ID_PATTERN.match(entry_id))
                 if valid and has_wav == has_json:
                     continue
-                # En fil der er ved at blive skrevet, får et minut.
+                # A file that is being written gets a minute.
                 if valid and now - int(entry_id.split("-")[0]) < 60_000:
                     continue
                 for name in names:

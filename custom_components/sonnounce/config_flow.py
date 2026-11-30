@@ -1,10 +1,10 @@
-"""Opsætningen i Home Assistant.
+"""The setup in Home Assistant.
 
-Der er ikke noget at udfylde: Sonnounce finder selv højttalerne. Under
-Konfigurer er der to valg: "Tilføj en telefon eller computer", der åbner for
-parring i fem minutter, og "Indstillinger", hvor man kan slå "Gem beskeder" til
-og skrive adressen på en højttaler, hvis Home Assistant og højttalerne står på
-hvert sit net.
+There is nothing to fill in: Sonnounce finds the speakers itself. Under
+Configure there are two choices: "Add a phone or computer", which opens
+pairing for five minutes, and "Settings", where you can turn on "Save announcements"
+and enter the address of a speaker if Home Assistant and the speakers are on
+separate networks.
 """
 
 from __future__ import annotations
@@ -38,7 +38,7 @@ class SonnounceConfigFlow(ConfigFlow, domain=DOMAIN):
         return self.async_show_form(step_id="user")
 
     async def async_step_zeroconf(self, discovery_info: ZeroconfServiceInfo) -> ConfigFlowResult:
-        """En Sonos-højttaler dukkede op på nettet."""
+        """A Sonos speaker showed up on the network."""
         announcer = self.hass.data.get(DOMAIN)
         if announcer is not None:
             announcer.remember_host(str(discovery_info.ip_address))
@@ -65,7 +65,7 @@ class SonnounceOptionsFlow(OptionsFlow):
         return self.async_show_menu(step_id="init", menu_options=["pair", "settings"])
 
     async def async_step_pair(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
-        """Åbner for parring. Kun administratorer kan nå hertil."""
+        """Opens pairing. Only administrators can get here."""
         announcer = self.hass.data.get(DOMAIN)
         if announcer is None:
             return self.async_abort(reason="not_ready")

@@ -1,9 +1,9 @@
-"""Beskederne mens højttalerne henter dem.
+"""The announcements while the speakers fetch them.
 
-I iPhone-appen ligger den samme server inde i telefonen. Er man ude, kan
-højttaleren ikke nå telefonen — så er det Home Assistant, inde i huset, der
-holder filen mens den bliver hentet. Den ligger i hukommelsen, ikke på disken,
-og forsvinder efter to minutter.
+In the iPhone app the same server lives inside the phone. When you are out, the
+speaker cannot reach the phone — so it is Home Assistant, inside the house, that
+holds the file while it is fetched. It is kept in memory, not on disk, and
+disappears after two minutes.
 """
 
 from __future__ import annotations
@@ -23,6 +23,9 @@ from .const import CLIP_PATH
 _LOGGER = logging.getLogger(__name__)
 
 LIFETIME = 120
+# At most this many clips, and this many bytes in total, at a time.
+MAX_CLIPS = 30
+MAX_TOTAL_BYTES = 100 * 1024 * 1024
 
 
 @dataclass
@@ -44,6 +47,12 @@ class ClipStore:
         clip = Clip(data=data, content_type=content_type)
         clip.handle = self.hass.loop.call_later(LIFETIME, self.drop, clip_id)
         self._clips[clip_id] = clip
+        # A cap on how much is held in memory at once. If it is reached, the
+        # oldest go first — they have usually already played.
+        while len(self._clips) > MAX_CLIPS or (
+            len(self._clips) > 1 and sum(len(c.data) for c in self._clips.values()) > MAX_TOTAL_BYTES
+        ):
+            self.drop(next(iter(self._clips)))
         return clip_id
 
     @callback
@@ -56,10 +65,11 @@ class ClipStore:
         return self._clips.get(clip_id)
 
     async def wait_for_fetch(self, clip_id: str, timeout: float) -> bool:
-        """Venter på at en højttaler henter klippet.
+        """Waits for a speaker to fetch the clip.
 
-        Sonos svarer gladeligt at kommandoen lykkedes, uden at der kommer lyd
-        ud. Hentningen er det eneste håndfaste tegn på at beskeden nåede frem.
+        Sonos happily replies that the command succeeded without any sound
+        coming out. The fetch is the only solid sign that the announcement got
+        through.
         """
         clip = self._clips.get(clip_id)
         if not clip:
@@ -78,7 +88,7 @@ class ClipStore:
 
 
 class ClipView(HomeAssistantView):
-    """Det højttaleren henter fra. Uden login — en højttaler har ikke noget."""
+    """What the speaker fetches from. No login — a speaker does not have one."""
 
     url = CLIP_PATH + "/{clip_id}"
     name = "api:sonnounce:clip"
@@ -92,7 +102,7 @@ class ClipView(HomeAssistantView):
         clip = store.get(clip_id) if store else None
         if not clip:
             return web.Response(status=404, text="not found")
-        _LOGGER.debug("%s hentede %s (%d bytes)", request.remote, clip_id, len(clip.data))
+        _LOGGER.debug("%s fetched %s (%d bytes)", request.remote, clip_id, len(clip.data))
         clip.fetched.set()
         headers = {
             "Content-Type": clip.content_type,

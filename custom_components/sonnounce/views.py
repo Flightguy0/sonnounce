@@ -1,32 +1,32 @@
-"""Det appen ringer til.
+"""What the app calls.
 
-Der er intet login i appen. Telefonen henter en nøgle med `pair`, og den
-nøgle sendes med i headeren `X-Sonnounce-Key` på alle andre kald — hjemme og
-ude, over hvilken fjernadgang man end har. Et almindeligt Home Assistant-login
-(Bearer) virker også, så man kan bruge kaldene fra sine egne scripts.
+There is no login in the app. The phone fetches a key with `pair`, and that
+key is sent in the `X-Sonnounce-Key` header on every other call — at home and
+away, over whatever remote access you have. A regular Home Assistant login
+(Bearer) works too, so the calls can be used from your own scripts.
 
-`pair` udleverer kun nøglen, når en administrator har åbnet for det under
-Konfigurer ("Tilføj en telefon eller computer"). Vinduet står åbent i fem
-minutter og lukker, så snart én enhed har fået nøglen. Derudover skal kaldet
-komme fra husets eget net og ikke gennem Home Assistant Cloud. Med et
-administrator-login (Bearer) udleveres nøglen uden vindue.
+`pair` only hands out the key when an administrator has opened for it under
+Configure ("Add a phone or computer"). The window stays open for five
+minutes and closes as soon as one device has received the key. In addition, the
+call must come from the home's own network and not through Home Assistant Cloud.
+With an administrator login (Bearer) the key is handed out without a window.
 
-Forkerte nøgler tælles pr. afsender. Efter for mange svares der 429 et
-kvarter, så appen ikke tror at dens egen nøgle er blevet ugyldig.
+Wrong keys are counted per sender. After too many, the answer is 429 for a
+quarter of an hour, so the app doesn't think its own key has become invalid.
 
-  GET    /api/sonnounce/hello              findes Sonnounce her
-  GET    /api/sonnounce/pair               nøglen (kun når der er åbnet for det)
-  GET    /api/sonnounce/info               version og adresserne ude og hjemme
-  GET    /api/sonnounce/speakers           højttalerne der kan sendes til
-  POST   /api/sonnounce/announce           send en besked (kroppen er lyden)
-  GET    /api/sonnounce/archive            er "Gem beskeder" slået til, hvor mange
-  POST   /api/sonnounce/archive            gem en kopi (kroppen er WAV-filen)
-  GET    /api/sonnounce/archive/list       listen over gemte beskeder
-  GET    /api/sonnounce/archive/file/<id>  én besked
-  DELETE /api/sonnounce/archive/file/<id>  slet én besked
+  GET    /api/sonnounce/hello              is Sonnounce here
+  GET    /api/sonnounce/pair               the key (only when pairing is open)
+  GET    /api/sonnounce/info               version and the away and home addresses
+  GET    /api/sonnounce/speakers           the speakers that can be sent to
+  POST   /api/sonnounce/announce           send an announcement (the body is the audio)
+  GET    /api/sonnounce/archive            is "Save announcements" on, how many
+  POST   /api/sonnounce/archive            save a copy (the body is the WAV file)
+  GET    /api/sonnounce/archive/list       the list of saved announcements
+  GET    /api/sonnounce/archive/file/<id>  one announcement
+  DELETE /api/sonnounce/archive/file/<id>  delete one announcement
 
-Indstillingerne til en afsendelse står i adressen (`?speakers=…&volume=…`), så
-kroppen kan være selve lydfilen. Højttalernavnene er en JSON-liste.
+The settings for a send are in the URL (`?speakers=…&volume=…`), so the
+body can be the audio file itself. The speaker names are a JSON list.
 """
 
 from __future__ import annotations
@@ -68,7 +68,7 @@ def _not_ready() -> web.Response:
 
 
 def _float(value: str | None) -> float | None:
-    """Et tal fra adressen. "inf", "nan" og det der ikke er et tal, tæller som intet."""
+    """A number from the URL. "inf", "nan" and anything that is not a number count as nothing."""
     try:
         number = float(value) if value not in (None, "") else None
     except ValueError:
@@ -82,7 +82,7 @@ def _int(value: str | None) -> int | None:
 
 
 def _seconds(value: str | None) -> float | None:
-    """Beskedens længde. Højst en time; resten er en fejl, og så regnes den ud."""
+    """The announcement's length. At most an hour; anything else is an error, and then it is calculated."""
     number = _float(value)
     return number if number is not None and 0 < number <= 3600 else None
 
@@ -104,13 +104,13 @@ async def _body(request: web.Request) -> bytes:
 
 
 class SonnounceView(HomeAssistantView):
-    """Kræver Sonnounce-nøglen eller et Home Assistant-login."""
+    """Requires the Sonnounce key or a Home Assistant login."""
 
     requires_auth = False
 
     @staticmethod
     def check(request: web.Request) -> web.Response | None:
-        """`None` hvis kaldet må gå igennem, ellers svaret der skal gives."""
+        """`None` if the call may go through, otherwise the response to give."""
         announcer = _announcer(request)
         if not announcer:
             return _not_ready()
@@ -150,12 +150,12 @@ def _is_home(request: web.Request) -> bool:
 
 
 def _asked_locally(request: web.Request) -> bool:
-    """Om telefonen ringede på en adresse der kun findes derhjemme.
+    """Whether the phone called an address that only exists at home.
 
-    En dobbelt bund til `_is_home`. Står der en omvendt proxy på samme maskine
-    (fx en tunnel til internettet), kan et kald udefra se ud som om det kom fra
-    maskinen selv. Men det kom ind på det offentlige navn — en IP-adresse på
-    husets net, et .local-navn eller den interne adresse er det kun hjemme.
+    A second safeguard for `_is_home`. If a reverse proxy runs on the same machine
+    (e.g. a tunnel to the internet), a call from outside can look as if it came from
+    the machine itself. But it came in on the public name — an IP address on the
+    home network, a .local name or the internal address is only used at home.
     """
     host = (request.host or "").rsplit(":", 1)[0].strip("[]").lower()
     if host in ("localhost",) or host.endswith(".local"):
@@ -172,7 +172,7 @@ NOTIFY_PAIRING = "sonnounce_pairing"
 
 
 async def _notify(hass: HomeAssistant, which: str) -> None:
-    """En besked i Home Assistant, på brugerens eget sprog."""
+    """A notification in Home Assistant, in the user's own language."""
     texts = await async_get_translations(hass, hass.config.language, "exceptions", [DOMAIN])
     prefix = f"component.{DOMAIN}.exceptions."
     title = texts.get(prefix + "notify_title.message", "Sonnounce")
@@ -187,10 +187,10 @@ def _is_admin(request: web.Request) -> bool:
 
 
 class PairView(HomeAssistantView):
-    """Udleverer nøglen til en ny telefon eller computer. Det er hele parringen.
+    """Hands out the key to a new phone or computer. That is the whole pairing.
 
-    Kræver at en administrator har åbnet for det under Konfigurer — eller et
-    administrator-login på selve kaldet.
+    Requires an administrator to have opened for it under Configure — or an
+    administrator login on the call itself.
     """
 
     url = "/api/sonnounce/pair"
@@ -206,8 +206,8 @@ class PairView(HomeAssistantView):
             if is_cloud_connection(hass) or not _is_home(request) or not _asked_locally(request):
                 return _error("pairing is only possible from home", HTTPStatus.FORBIDDEN)
             if not announcer.pairing_open:
-                # Appen siger selv at man skal være hjemme. Beskeden i Home
-                # Assistant fortæller hvad der faktisk mangler.
+                # The app itself says you must be at home. The notification in Home
+                # Assistant tells what is actually missing.
                 await _notify(hass, "pairing_closed")
                 return _error(
                     "pairing is not open: in Home Assistant, open Sonnounce, choose "
@@ -230,7 +230,7 @@ class PairView(HomeAssistantView):
 
 
 class HelloView(HomeAssistantView):
-    """Uden login, så appen kan se om Sonnounce er installeret før man logger ind."""
+    """No login, so the app can see whether Sonnounce is installed before signing in."""
 
     url = "/api/sonnounce/hello"
     name = "api:sonnounce:hello"
@@ -263,8 +263,8 @@ class InfoView(SonnounceView):
                 "uuid": await instance_id.async_get(hass),
                 "name": hass.config.location_name,
                 "ready": DOMAIN in hass.data,
-                # Adressen udefra: Home Assistant Cloud, eller den man selv har
-                # skrevet ind. Mangler den, kan appen kun bruges hjemme.
+                # The address from outside: Home Assistant Cloud, or the one you have
+                # entered yourself. Without it, the app can only be used at home.
                 "externalUrl": external,
                 "internalUrl": internal,
             }
@@ -310,7 +310,7 @@ class AnnounceView(SonnounceView):
                 duck=q.get("duck", "true") != "false",
                 duration=_seconds(q.get("durationSeconds")),
                 host=q.get("host"),
-                # Appen siger nej, når beskeden allerede gemmes et andet sted.
+                # The app says no when the announcement is already saved somewhere else.
                 archive=q.get("archive", "true") != "false",
             )
         except AnnounceError as err:
@@ -331,7 +331,7 @@ class ArchiveView(SonnounceView):
         return web.json_response(await announcer.archive.stats())
 
     async def post(self, request: web.Request) -> web.Response:
-        """En kopi fra telefonen af en besked den selv sendte hjemme."""
+        """A copy from the phone of an announcement it sent itself at home."""
         if denied := self.check(request):
             return denied
         announcer = _announcer(request)

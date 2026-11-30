@@ -1,12 +1,12 @@
-"""Sonnounce — Home Assistant-delen.
+"""Sonnounce — the Home Assistant part.
 
-Appen på telefonen taler selv direkte med højttalerne, og det er stadig den vej
-der bruges hjemme. Den her integration findes af samme grund som Homey-appen:
-når telefonen ikke er på husets net, kan højttaleren ikke hente lyden fra den.
-Home Assistant står i huset, så den kan holde filen frem imens.
+The phone app talks directly to the speakers itself, and that is still the path
+used at home. This integration exists for the same reason as the Homey app:
+when the phone is not on the home network, the speaker cannot fetch the audio
+from it. Home Assistant is in the house, so it can serve the file meanwhile.
 
-Beskeden går telefon → Home Assistants fjernadgang → Home Assistant →
-højttaleren henter den lokalt. Lyden lander aldrig et offentligt sted.
+The announcement goes phone → Home Assistant remote access → Home Assistant →
+the speaker fetches it locally. The audio never lands anywhere public.
 """
 
 from __future__ import annotations
@@ -15,7 +15,6 @@ from datetime import timedelta
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.typing import ConfigType
@@ -32,18 +31,15 @@ from .const import (
 )
 from .views import ALL_VIEWS
 
-# Sonnounce sættes op i brugerfladen, ikke i configuration.yaml.
-CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
-
-# Sonnounce sættes op i brugerfladen, ikke i configuration.yaml.
+# Sonnounce is set up in the UI, not in configuration.yaml.
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
-    """Adresserne registreres med det samme og bliver stående.
+    """The endpoints are registered right away and stay registered.
 
-    Home Assistant kan ikke fjerne en adresse igen, så de spørger selv om
-    integrationen er sat op, og svarer pænt hvis den ikke er.
+    Home Assistant cannot remove an endpoint again, so they check themselves
+    whether the integration is set up, and answer politely if it is not.
     """
     for view in ALL_VIEWS:
         hass.http.register_view(view())

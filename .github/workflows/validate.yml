@@ -22,3 +22,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: home-assistant/actions/hassfest@master
+
+  tests:
+    name: Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run the tests inside the Home Assistant image
+        run: >
+          docker run --rm -v "$PWD":/w -w /w --entrypoint sh
+          ghcr.io/home-assistant/home-assistant:stable
+          -c "pip install -q pytest && python -m pytest -q -p no:cacheprovider tests"

@@ -1,41 +1,41 @@
-"""Faste værdier for Sonnounce."""
+"""Constants for Sonnounce."""
 
 from __future__ import annotations
 
 DOMAIN = "sonnounce"
-VERSION = "2.3.1"
+VERSION = "2.3.2"
 
-# Indstillinger, sat under Konfigurer på integrationen.
+# Options, set under Configure on the integration.
 CONF_ARCHIVE_ENABLED = "archive_enabled"
 CONF_ARCHIVE_DAYS = "archive_days"
 CONF_SPEAKER_HOST = "speaker_host"
-# Ikke en indstilling, men en knap: laver en ny nøgle, så alle telefoner
-# skal tilføje Home Assistant igen.
+# Not an option but a button: creates a new key, so every phone has to add
+# Home Assistant again.
 CONF_RESET_KEY = "reset_key"
 
-# Hvor længe en ny telefon kan tilføjes, efter at nogen har valgt "Tilføj en
-# telefon eller computer" under Konfigurer.
+# How long a new phone can be added after someone has chosen "Add a phone or
+# computer" under Configure.
 PAIRING_SECONDS = 5 * 60
 
-# Forkerte nøgler: så mange fra samme afsender, og så er den afsender lukket
-# ude et kvarter.
+# Wrong keys: this many from the same sender, and that sender is locked out
+# for a quarter of an hour.
 MAX_FAILURES = 20
 LOCKOUT_SECONDS = 15 * 60
 
 DEFAULT_ARCHIVE_DAYS = 30
 
-# Hændelser automatiseringer kan bygge på — Home Assistants svar på Homeys
-# flow-kort.
+# Events automations can build on — Home Assistant's answer to Homey's flow
+# cards.
 EVENT_PLAYED = "sonnounce_played"
 EVENT_FAILED = "sonnounce_failed"
 EVENT_SPEAKERS_LOST = "sonnounce_speakers_lost"
 EVENT_SPEAKERS_FOUND = "sonnounce_speakers_found"
 
-# Fem minutter lyd i 22 kHz, 16 bit mono er omkring 13 MB. Home Assistant
-# tager selv imod op til 16 MB i ét kald.
+# Five minutes of 22 kHz, 16-bit mono audio is about 13 MB. Home Assistant
+# itself accepts up to 16 MB in one request.
 MAX_BYTES = 16 * 1024 * 1024
 
-# Stien højttalerne henter beskeden fra. Den skal kunne nås uden login, for
-# en højttaler har ikke noget login; id'et er tilfældigt og lever kun to
-# minutter.
+# The path the speakers fetch the announcement from. It must be reachable
+# without login, since a speaker has no login; the id is random and lives for
+# only two minutes.
 CLIP_PATH = "/api/sonnounce/clip"
